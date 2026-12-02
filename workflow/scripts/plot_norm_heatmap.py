@@ -119,29 +119,18 @@ def ordered(table, sprinzl):
     return [str(name) for name in order.sort_values().index]
 
 
-def spanning(table):
-    """Median reads spanning each tRNA, base calls plus deletions.
-
-    The median is taken over positions per replicate, then over replicates,
-    as in plot_heatmap.R --coverage_groups.
-    """
-    reads = pd.DataFrame({
-        column: table[column].str.split(",", expand=True).astype(float)
-        .sum(axis=1) + table[column.replace("bases", "deletions")]
-        for column in table.filter(regex=r"^bases\d\d+$")})
-    return reads.groupby(table.contig).median().median(axis=1)
-
-
 def blocks(table, trnas, args):
     """The tRNAs as (label, tRNAs) blocks, by coverage, by --group, or one."""
     if args.coverage_split:
-        # the parts of a boxplot of log coverage, as cut by plot_heatmap.R
-        reads = spanning(table).reindex(trnas)
+        # the parts of a boxplot of log coverage.
+        # The higher bar, so no bar exceeds its block's label
+        reads = (table.groupby("contig")[["coverage1", "coverage2"]].median()
+                 .max(axis=1).reindex(trnas))
         q1, q3 = np.quantile(np.log10(reads), [.25, .75])
         bins = np.digitize(np.log10(reads), [q1, q3, q3 + 1.5 * (q3 - q1)],
                            right=True)
-        return [(f"{reads[bins == b].min():.0f}-{reads[bins == b].max():.0f} "
-                 f"reads, {PARTS[b]}", list(reads.index[bins == b]))
+        return [((f"{reads[bins == b].min():.0f}-{reads[bins == b].max():.0f} "
+                  f"reads, {PARTS[b]}"), list(reads.index[bins == b]))
                 for b in sorted(set(bins))]
     if args.group:
         names = pd.read_csv(args.trna_annotation, sep="\t")
@@ -153,19 +142,38 @@ def blocks(table, trnas, args):
     return [(None, trnas)]
 
 
-def layout(groups):
+def layout(groups, gap=0):
     """Return the rows of the figure, and the block labels.
 
     groups is a list of (label, tRNAs). rows lists the tRNAs in drawing order,
-    with None for the row of each label. labels lists (row index, label).
+    with None for the row of each label and for gap empty rows before every
+    label but the first. labels lists (row index, label).
     """
     rows, labels = [], []
     for label, members in groups:
         if label is not None:
+            if rows:
+                rows += [None] * gap
             labels.append((len(rows), label))
             rows.append(None)
         rows += members
     return rows, labels
+
+
+def spans(rows, *, split):
+    """Return (first row, row count) per coverage axes.
+
+    With split, one per run of tRNA rows, else one over all rows.
+    """
+    if not split:
+        return [(0, len(rows))]
+    runs = []
+    for index, trna in enumerate(rows):
+        if trna and (index == 0 or not rows[index - 1]):
+            runs.append([index, 0])
+        if trna:
+            runs[-1][1] += 1
+    return [tuple(run) for run in runs]
 
 
 def colour_top(table, columns, args):
@@ -202,27 +210,27 @@ def text_width(strings, size):
                for string in strings)
 
 
-def panel(columns, rows, names, labels, *, coverage):
+def panel(columns, rows, names, labels, *, spans):
     """A figure whose cells are PITCH points square, with R's margins.
 
-    Returns the figure, the heatmap axes, and the coverage axes or None.
+    spans is (first row, row count) per coverage axes, or empty for none.
+    Returns the figure, the heatmap axes, and the list of coverage axes.
     """
     name_w = text_width(names, TICK)
     left = name_w + PAD_LEFT + SIDE
     bottom = text_width(labels, TICK) + PAD_BOTTOM
-    aside = name_w + COVER_GAP + COVER_W if coverage else 0
+    aside = name_w + COVER_GAP + COVER_W if spans else 0
     width = left + columns * PITCH + aside + PAD_RIGHT + SIDE
     height = PAD_TOP + rows * PITCH + bottom
 
     fig = plt.figure(figsize=(width / 72, height / 72))
     ax = fig.add_axes([left / width, bottom / height,
                        columns * PITCH / width, rows * PITCH / height])
-    if not coverage:
-        return fig, ax, None
-
-    bars = fig.add_axes([(width - SIDE - PAD_RIGHT - COVER_W) / width,
-                         bottom / height, COVER_W / width,
-                         rows * PITCH / height])
+    # rows count down from the top; axes are placed from the bottom
+    bars = [fig.add_axes([(width - SIDE - PAD_RIGHT - COVER_W) / width,
+                          (bottom + (rows - first - count) * PITCH) / height,
+                          COVER_W / width, count * PITCH / height])
+            for first, count in spans]
     return fig, ax, bars
 
 
@@ -230,45 +238,51 @@ def thousands(value, _):
     return f"{value / 1000:g}K" if value >= 1000 else f"{value:g}"
 
 
-def coverage_bars(fig, bars, table, rows, conditions):
-    """Median coverage per tRNA, one bar per condition, beside the heatmap."""
-    trnas = [trna for trna in rows if trna]
-    at = [index + .5 for index, trna in enumerate(rows) if trna]
-    medians = table.groupby("contig")[["coverage1", "coverage2"]].median()
-    medians = medians.reindex(trnas)
-    height = BAR_PT / PITCH
-    for offset, column, colour in ((-height / 2, "coverage1", CONDITION[0]),
-                                   (height / 2, "coverage2", CONDITION[1])):
-        bars.barh([y + offset for y in at],
-                  medians[column], height=height, color=colour, zorder=2)
+def coverage_bars(bars, spans, table, rows, conditions):
+    """Median coverage per tRNA, one bar per condition, beside the heatmap.
 
-    # ggplot's grid: a major line per row and per x break, minors between
-    bars.set_axisbelow(True)
-    bars.grid(which="major", color=GRID, linewidth=.87)
-    bars.grid(axis="x", which="minor", color=GRID, linewidth=.44)
-    bars.xaxis.set_minor_locator(AutoMinorLocator(2))
-    bars.set_yticks(range(len(rows) + 1), minor=True)
-    # minor breaks are drawn as grid lines, without ticks
-    bars.tick_params(which="minor", length=0)
-    bars.set_ylim(len(rows), 0)
-    bars.set_yticks(at, trnas, fontsize=TICK)
-    # the names are repeated in the gap between the heatmap and the bars
-    bars.tick_params(axis="y", length=2.2, width=.87, color="#333333",
-                     labelsize=TICK, pad=2.5)
-    bars.set_xlabel("median coverage", fontsize=AXIS_TITLE)
-    bars.xaxis.set_major_formatter(FuncFormatter(thousands))
-    bars.tick_params(axis="x", labelsize=TICK, length=2.2, width=.87,
-                     color="#333333", labelcolor=AXIS, pad=1.5)
-    for side in ("top", "right", "left", "bottom"):
-        bars.spines[side].set_color("#333333")
-        bars.spines[side].set_linewidth(.5)
+    bars and spans pair up, one coverage axes per span of rows, each with its
+    own x range.
+    """
+    medians = table.groupby("contig")[["coverage1", "coverage2"]].median()
+    height = BAR_PT / PITCH
+    for axes, (first, count) in zip(bars, spans):
+        part = rows[first:first + count]
+        trnas = [trna for trna in part if trna]
+        at = [index + .5 for index, trna in enumerate(part) if trna]
+        for offset, column, colour in ((-height / 2, "coverage1", CONDITION[0]),
+                                       (height / 2, "coverage2", CONDITION[1])):
+            axes.barh([y + offset for y in at], medians[column].reindex(trnas),
+                      height=height, color=colour, zorder=2)
+
+        # ggplot's grid: a major line per row and per x break, minors between
+        axes.set_axisbelow(True)
+        axes.grid(which="major", color=GRID, linewidth=.87)
+        axes.grid(axis="x", which="minor", color=GRID, linewidth=.44)
+        axes.xaxis.set_minor_locator(AutoMinorLocator(2))
+        axes.set_yticks(range(count + 1), minor=True)
+        # minor breaks are drawn as grid lines, without ticks
+        axes.tick_params(which="minor", length=0)
+        axes.set_ylim(count, 0)
+        axes.set_yticks(at, trnas, fontsize=TICK)
+        # the names are repeated in the gap between the heatmap and the bars
+        axes.tick_params(axis="y", length=2.2, width=.87, color="#333333",
+                         labelsize=TICK, pad=2.5)
+        axes.xaxis.set_major_formatter(FuncFormatter(thousands))
+        axes.xaxis.set_major_locator(MaxNLocator(nbins=3))
+        axes.tick_params(axis="x", labelsize=TICK, length=2.2, width=.87,
+                         color="#333333", labelcolor=AXIS, pad=1.5)
+        for side in ("top", "right", "left", "bottom"):
+            axes.spines[side].set_color("#333333")
+            axes.spines[side].set_linewidth(.5)
+    bars[-1].set_xlabel("median coverage", fontsize=AXIS_TITLE)
 
     keys = [Rectangle((0, 0), 1, 1, facecolor=colour, edgecolor="none")
             for colour in CONDITION]
-    bars.legend(keys, conditions, frameon=False, fontsize=TICK,
-                loc="lower left", bbox_to_anchor=(.18, 1.02),
-                handlelength=1.2, handleheight=1.2, labelspacing=.45,
-                handletextpad=.5)
+    bars[0].legend(keys, conditions, frameon=False, fontsize=TICK,
+                   loc="lower left", bbox_to_anchor=(.18, 1.02),
+                   handlelength=1.2, handleheight=1.2, labelspacing=.45,
+                   handletextpad=.5)
 
 
 def key_band(fig, ax, scale, fdr):
@@ -342,8 +356,9 @@ def main():
     parser.add_argument("--trna_annotation",
                         help="trna_annotation.tsv: trna, amino_acid, anti_codon")
     parser.add_argument("--coverage_split", action="store_true",
-                        help="blocks by median coverage, the parts of a "
-                             "boxplot of log10 reads. --group is ignored")
+                        help="blocks by the higher condition's median "
+                             "coverage, the parts of a boxplot of its log10. "
+                             "--group is ignored")
     parser.add_argument("--max_score", type=float,
                         help="top of the colour scale")
     parser.add_argument("--scale_with", nargs="*", default=[],
@@ -366,11 +381,15 @@ def main():
 
     trnas = sorted(table.contig.unique())
     positions = ordered(table, args.sprinzl)
-    rows, labels = layout(blocks(table, trnas, args))
+    # a split block's coverage axes has its own x tick labels. The gap row
+    # holds them clear of the next block
+    split = bool(args.coverage_split and args.conditions)
+    rows, labels = layout(blocks(table, trnas, args), gap=int(split))
     cells = grid(table, rows, positions)
     scale = Normalize(0, colour_top(table, columns, args) or 1)
+    cover = spans(rows, split=split) if args.conditions else []
     fig, ax, bars = panel(len(positions), len(rows), trnas, positions,
-                          coverage=bool(args.conditions))
+                          spans=cover)
     called = cells.called.fillna(value=False)
     side = np.where(called, CALLED, UNCALLED) * PITCH
     ax.scatter(cells.x, cells.y, s=side ** 2, marker="s",
@@ -401,8 +420,8 @@ def main():
                  1 - 11 / (fig.get_figheight() * 72), args.title,
                  fontsize=TITLE, va="top")
 
-    if bars is not None:
-        coverage_bars(fig, bars, table, rows, args.conditions)
+    if bars:
+        coverage_bars(bars, cover, table, rows, args.conditions)
     key_band(fig, ax, scale, args.fdr)
     # the page size is set by the margins, and a tight bounding box would
     # change it
